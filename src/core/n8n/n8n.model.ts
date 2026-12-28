@@ -69,6 +69,9 @@ export interface N8nListedWorkflow extends N8nWorkflowSummary, N8nWorkflowVersio
  * default to `{}`; `pinData` is left out when the instance omits it or sends `null`.
  */
 export interface N8nWorkflow extends N8nWorkflowSummary, N8nWorkflowVersions {
+  nodeGroups?: unknown[];
+  description?: string;
+  versionCounter?: number;
   nodes: unknown[];
   connections: Record<string, unknown>;
   settings: Record<string, unknown>;

@@ -1,8 +1,10 @@
-import { CommandDefinition, Deps } from '#src/cli/cli.model';
+import { CliResult, CommandDefinition, Deps } from '#src/cli/cli.model';
 import { DeployOutput, DeployRunOptions } from '#src/cli/commands/deploy/deploy.model';
 import { renderDelivery, renderSharedEntries } from '#src/cli/commands/deploy/deploy.render';
 import { defineCommand } from '#src/cli/define-command';
 import { renderConfigError, renderTargets } from '#src/cli/targets.render';
+import { expectedError } from '#src/cli/errors.render';
+import { baseNameOf, isStableName } from '#src/core/compile/load-workflows';
 import { credentialsFilePath } from '#src/core/compile/credential-lists';
 import {
   EXIT_API_KEY_REJECTED,
@@ -16,10 +18,9 @@ import {
   EXIT_UNREACHABLE,
   EXIT_USAGE,
 } from '#src/cli/exit-codes';
-import { err } from '#src/core/common/result';
+import { Result, err, ok } from '#src/core/common/result';
 import { CONFIG_FILE, checkWorkflowFolders } from '#src/core/config/project-config';
 import { deliverTargets, loadDeliverySources } from '#src/core/deliver/deliver';
-import { DeliverySources } from '#src/core/deliver/deliver.model';
 import { LOCK_FILE } from '#src/core/lock/lock-file';
 import { LockStore } from '#src/core/lock/lock-file.model';
 import { COMMUNITY_PACKAGE_LIST_SCOPE, CREDENTIAL_LIST_SCOPE, MIN_N8N_VERSION } from '#src/core/n8n/n8n-api';
@@ -40,6 +41,10 @@ your workflows by these ids only: never by name or tag, and it never touches a w
 not record. Commit the file after each deploy that changes it, so the next deploy, from any
 machine, updates the same workflows. A recorded id that n8n no longer has (deleted for good)
 is created again from code, and the new id recorded.
+
+Deploy records the saved draft hash after writing. A different or missing hash blocks an
+update or restore. Review lift diff and the settings in n8n before using --expect-draft
+with the exact name and hash reported. This deploys only that workflow on one target.
 
 Nothing is written until the instance proves it saves drafts (n8n ${MIN_N8N_VERSION} or later).
 A failure on one workflow fails only that workflow; the others are still delivered.
@@ -87,7 +92,7 @@ export const deployCommand: CommandDefinition = defineCommand({
       [EXIT_API_KEY_REJECTED, 'The API key is rejected'],
       [EXIT_PARTIAL_FAILURE, 'At least one workflow failed; the others were delivered'],
       [EXIT_DRAFTS_UNSUPPORTED, `The instance is older than n8n ${MIN_N8N_VERSION}: nothing was written`],
-      [EXIT_LOCK_WRITE_FAILED, `A workflow was created but ${LOCK_FILE} could not be written: the run stopped there`],
+      [EXIT_LOCK_WRITE_FAILED, `A workflow was saved but ${LOCK_FILE} could not be written: the run stopped there`],
       [EXIT_CREDENTIALS_MISSING, 'Workflows use credentials the target does not provide: nothing was written to it'],
       [EXIT_CREDENTIAL_SCOPE_MISSING, `Workflows use credential(), and the API key lacks the ${CREDENTIAL_LIST_SCOPE} scope: nothing was written to the target`],
       [EXIT_NODES_MISSING, 'Workflows use community or native nodes the instance cannot run: nothing was written to the target'],
@@ -96,35 +101,66 @@ export const deployCommand: CommandDefinition = defineCommand({
   allowPositionals: false,
   options: {
     'dry-run': { type: 'boolean', description: 'Show what deploy would do; write nothing', mode: true },
+    'expect-draft': { type: 'string', valueName: 'name:hash', single: true, description: 'Deploy only one reviewed draft if its current hash still matches' },
     'skip-node-check': { type: 'boolean', description: 'Deploy without checking that the instance has the nodes' },
     json: { type: 'boolean', description: 'Print the report as JSON', format: true },
   },
-  needs: ['targets', 'isDirectory', 'loadCredentialsFiles', 'loadWorkflowFiles', 'readLockFile', 'writeLockFile', 'nativeNodes', 'progress'],
-  prepare: async ({ format }, { targets: { config, selected }, isDirectory, loadCredentialsFiles, loadWorkflowFiles }) => {
+  needs: ['targets', 'isDirectory', 'loadCredentialsFiles', 'loadWorkflowFiles', 'readLockFile', 'writeLockFile', 'acquire_deploy', 'nativeNodes', 'progress'],
+  prepare: async ({ format, options, target }, { targets: { config, selected }, isDirectory }) => {
     const folders = await checkWorkflowFolders(config, [...selected], isDirectory);
     if (!folders.ok) {
       return err(renderConfigError(folders.error, format));
     }
-    const sources = await loadDeliverySources(config, selected, { loadCredentialsFiles, loadWorkflowFiles });
-    return sources.ok ? sources : err(renderSharedEntries(sources.error, format));
+    const expected = options.text('expect-draft');
+    if (expected !== undefined) {
+      const [name, hash, extra] = expected.split(':');
+      if (target.kind === 'all' || !name || !isStableName(name) || !hash || !/^[a-f0-9]{64}$/.test(hash) || extra !== undefined) {
+        return err(expectedError({ kind: 'usage', message: 'Use --expect-draft <name>:<hash> with one target', exitCode: EXIT_USAGE }, format));
+      }
+      return ok({ name, hash });
+    }
+    return ok(undefined);
   },
   modes: {
-    'dry-run': (sources, deps, { target, options }) =>
-      eachTarget(sources, deps, { dryRun: true, named: target.kind !== 'default', skipNodeCheck: options.flag('skip-node-check') }),
+    'dry-run': (review, deps, { target, options, format }) =>
+      each_target(deps, { dryRun: true, named: target.kind !== 'default', skipNodeCheck: options.flag('skip-node-check') }, format, review),
   },
-  default: (sources, deps, { target, options }) =>
-    eachTarget(sources, deps, { dryRun: false, named: target.kind !== 'default', skipNodeCheck: options.flag('skip-node-check') }),
-  render: (runs, { format, target }) => renderTargets(runs, { json: format.json, all: target.kind === 'all' }),
+  default: (review, deps, { target, options, format }) =>
+    each_target(deps, { dryRun: false, named: target.kind !== 'default', skipNodeCheck: options.flag('skip-node-check') }, format, review),
+  render: (runs, { format, target }) => runs.ok ? renderTargets(runs.value, { json: format.json, all: target.kind === 'all' }) : runs.error,
 });
 
-/** Runs deploy, or the dry run `run.dryRun` names, on each selected target, and renders the run of each one. */
-async function eachTarget(
-  sources: DeliverySources,
-  { targets, readLockFile, writeLockFile, nativeNodes, progress }: Deps<'targets' | 'readLockFile' | 'writeLockFile' | 'nativeNodes' | 'progress'>,
+async function each_target(
+  deps: Deps<'targets' | 'loadCredentialsFiles' | 'loadWorkflowFiles' | 'readLockFile' | 'writeLockFile' | 'acquire_deploy' | 'nativeNodes' | 'progress'>,
   run: DeployRunOptions,
-): Promise<DeployOutput> {
-  const lock: LockStore = { read: () => readLockFile(LOCK_FILE), write: (text) => writeLockFile(LOCK_FILE, text) };
-  const { skipNodeCheck, ...format } = run;
-  const deliveries = await deliverTargets({ sources, targets: targets.selected, mode: format.dryRun ? 'dry-run' : 'deploy', skipNodeCheck }, { lock, nativeNodes, progress });
-  return deliveries.map((delivery) => renderDelivery(delivery, format));
+  format: { json: boolean },
+  review?: { name: string; hash: string },
+): Promise<Result<DeployOutput, CliResult>> {
+  const { targets: { config, selected }, readLockFile, writeLockFile, nativeNodes, progress } = deps;
+  const guard = run.dryRun ? undefined : await deps.acquire_deploy(selected.map((target) => target.connection.url.value));
+  if (guard !== undefined && !guard.ok) {
+    return err(expectedError({ kind: 'deploy-lock', message: guard.error.reason, exitCode: EXIT_USAGE }, format));
+  }
+  try {
+    const sources = await loadDeliverySources(config, selected, deps);
+    if (!sources.ok) {
+      return err(renderSharedEntries(sources.error, format));
+    }
+    if (review !== undefined) {
+      const folder = selected[0]?.workflows;
+      const files = folder === undefined ? [] : sources.value.files.get(folder)?.filter((file) => baseNameOf(file.path) === review.name);
+      if (folder === undefined || files?.length !== 1) {
+        return err(expectedError({ kind: 'usage', message: 'Expected one workflow file for the reviewed draft', exitCode: EXIT_USAGE }, format));
+      }
+      sources.value.files.set(folder, files);
+    }
+    const lock: LockStore = { read: () => readLockFile(LOCK_FILE), write: (text) => writeLockFile(LOCK_FILE, text) };
+    const { skipNodeCheck, ...view } = run;
+    const deliveries = await deliverTargets({
+      sources: sources.value, targets: selected, mode: run.dryRun ? 'dry-run' : 'deploy', skipNodeCheck, expectedDraft: review?.hash,
+    }, { lock, nativeNodes, progress });
+    return ok(deliveries.map((delivery) => renderDelivery(delivery, view)));
+  } finally {
+    await guard?.value();
+  }
 }

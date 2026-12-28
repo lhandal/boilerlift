@@ -42,10 +42,10 @@ export async function loadDeliverySources(
  * next ones. Each target's `credential()` markers resolve through its own list, and the lock file is read again for each
  * target, so a target sees the ids the one before it recorded.
  */
-export async function deliverTargets({ sources, targets, mode, skipNodeCheck = false }: DeliverInput, ports: DeliverPorts): Promise<TargetDelivery[]> {
+export async function deliverTargets({ sources, targets, mode, expectedDraft, skipNodeCheck = false }: DeliverInput, ports: DeliverPorts): Promise<TargetDelivery[]> {
   const deliveries: TargetDelivery[] = [];
   for (const target of targets) {
-    deliveries.push(await deliverTarget(target, sources, { dryRun: mode === 'dry-run', skipNodeCheck }, ports));
+    deliveries.push(await deliverTarget(target, sources, { dryRun: mode === 'dry-run', skipNodeCheck, expectedDraft }, ports));
   }
   return deliveries;
 }
@@ -53,7 +53,7 @@ export async function deliverTargets({ sources, targets, mode, skipNodeCheck = f
 async function deliverTarget(
   target: ConnectedTarget,
   { files, credentials }: DeliverySources,
-  { dryRun, skipNodeCheck }: { dryRun: boolean; skipNodeCheck: boolean },
+  { dryRun, skipNodeCheck, expectedDraft }: { dryRun: boolean; skipNodeCheck: boolean; expectedDraft?: string },
   { lock: store, nativeNodes, progress }: DeliverPorts,
 ): Promise<TargetDelivery> {
   const instance = target.connection.url.value;
@@ -73,6 +73,10 @@ async function deliverTarget(
     workflows,
     client: target.client,
     managed: managedIds(lock.value, instance),
+    draftHashes: new Map([...(lock.value.instances.get(instance) ?? [])].flatMap(([name, entry]) =>
+      entry.draftHash === undefined ? [] : [[name, entry.draftHash] as const])),
+    expectedDraft,
+    instance,
     target: target.name,
     credentials: targetCredentials(credentials, target.name),
     nativeNodes,

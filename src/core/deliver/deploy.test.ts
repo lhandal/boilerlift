@@ -1,8 +1,9 @@
+import { saved_hashes } from '#src/core/deliver/draft.fake';
 import { describe, expect, test } from 'vitest';
 import { NO_PROGRESS } from '#src/core/common/progress';
 import { fakeLocalWorkflow } from '#src/core/compile/workflow.fake';
 import { LocalWorkflow, StableName } from '#src/core/compile/workflow.model';
-import { planToReport } from '#src/core/deliver/apply-plan';
+import { applyPlan, planToReport } from '#src/core/deliver/apply-plan';
 import { deploy } from '#src/core/deliver/deploy';
 import { DeployErrorKind, DeployReport } from '#src/core/deliver/deploy.model';
 import { fakeLockWriter, fakeManaged } from '#src/core/lock/lock-file.fake';
@@ -25,10 +26,54 @@ function run(
   managed: Map<StableName, WorkflowId> = fakeManaged(),
   lock = fakeLockWriter(),
 ): Promise<DeployReport> {
-  return deploy({ workflows, target: 'dev', credentials: [], client: n8n.client, nativeNodes: fakeNativeNodes().source, managed, progress: NO_PROGRESS }, lock.writer);
+  return deploy({ workflows, draftHashes: saved_hashes(managed, n8n.workflows), target: 'dev', credentials: [], client: n8n.client, nativeNodes: fakeNativeNodes().source, managed, progress: NO_PROGRESS }, lock.writer);
 }
 
 describe('deploy', () => {
+  test('Should leave the draft alone when an editor saves after the plan was read', async () => {
+    const workflow = fakeLocalWorkflow('daily');
+    const managed = fakeManaged({ daily: 'abc' });
+    const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(workflow, { id: 'abc', name: 'Old name' })] });
+    const lock = fakeLockWriter({ entries: { daily: 'abc' } });
+    const plan = await planDeploy({
+      workflows: [workflow], client: n8n.client, managed, target: 'dev', credentials: [],
+      nativeNodes: fakeNativeNodes().source, draftHashes: saved_hashes(managed, n8n.workflows), progress: NO_PROGRESS,
+    });
+    const draft = n8n.workflows[0];
+    if (!draft) throw new Error('missing draft');
+    draft.settings.executionTimeout = 239;
+
+    const report = await applyPlan(plan, n8n.client, lock.writer, NO_PROGRESS);
+
+    expect(report.outcome).toBe('partial');
+    expect(n8n.calls.every((call) => call.startsWith('GET '))).toBe(true);
+    expect(lock.saves()).toBe(0);
+    expect(draft.settings.executionTimeout).toBe(239);
+  });
+
+  test('Should keep the new id without trusting its contents when creation readback fails', async () => {
+    const n8n = fakeN8n({ failures: [unreachable('GET /api/v1/workflows/w1', 'unavailable')] });
+    const lock = fakeLockWriter();
+
+    const report = await run([fakeLocalWorkflow('daily')], n8n, lock.managed(), lock);
+
+    expect(report.outcome).toBe('stopped');
+    expect(report.lockFile.changed).toBe(true);
+    expect(lock.recorded()).toEqual({ daily: 'w1' });
+  });
+
+  test('Should flag a possible overwrite when the revision count does not confirm one write', async () => {
+    const workflow = fakeLocalWorkflow('daily');
+    const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(workflow, { id: 'abc', name: 'Old name', versionCounter: 10 })] });
+    const lock = fakeLockWriter({ entries: { daily: 'abc' } });
+
+    const report = await run([workflow], n8n, lock.managed(), lock);
+
+    const first = report.results[0];
+    expect(first?.action === 'failed' ? first.error.detail : undefined).toContain('may have been overwritten');
+    expect(lock.saves()).toBe(0);
+  });
+
   test('Should report the workflow created with its new id when the lock file does not record it', async () => {
     const n8n = fakeN8n();
 
@@ -61,15 +106,15 @@ describe('deploy', () => {
     expect(lock.recorded()).toEqual({ 'crm-import': 'abc', 'invoice-sync': 'w1' });
   });
 
-  test('Should read only the spec before it creates a workflow when the lock file records nothing', async () => {
+  test('Should verify the new draft after creation when the lock file records nothing', async () => {
     const n8n = fakeN8n();
 
     await run([fakeLocalWorkflow('invoice-sync')], n8n);
 
-    expect(n8n.calls).toEqual(['GET /api/v1/openapi.yml', 'POST /api/v1/workflows']);
+    expect(n8n.calls).toEqual(['GET /api/v1/openapi.yml', 'POST /api/v1/workflows', 'GET /api/v1/workflows/w1']);
   });
 
-  test('Should update a recorded workflow by its id when it was renamed in n8n', async () => {
+  test('Should update a recorded workflow by its id when the local name changed', async () => {
     const workflow = fakeLocalWorkflow('crm-import');
     const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(workflow, { id: 'abc', name: 'Renamed in n8n' })] });
 
@@ -90,7 +135,7 @@ describe('deploy', () => {
     expect(n8n.workflows[0]).toEqual(unmanaged);
   });
 
-  test('Should not write the lock file when only recorded workflows changed', async () => {
+  test('Should refresh the saved draft hash when only recorded workflows changed', async () => {
     const lock = fakeLockWriter({ entries: { a: 'ida', b: 'idb' } });
     const n8n = fakeN8n({
       workflows: [fakeN8nWorkflow(fakeLocalWorkflow('a'), { id: 'ida', name: 'Old name' }), fakeN8nWorkflow(fakeLocalWorkflow('b'), { id: 'idb' })],
@@ -98,7 +143,7 @@ describe('deploy', () => {
 
     const report = await run([fakeLocalWorkflow('a'), fakeLocalWorkflow('b')], n8n, lock.managed(), lock);
 
-    expect({ saves: lock.saves(), lockFile: report.lockFile }).toEqual({ saves: 0, lockFile: { path: 'boilerlift.lock.json', changed: false } });
+    expect({ saves: lock.saves(), lockFile: report.lockFile }).toEqual({ saves: 1, lockFile: { path: 'boilerlift.lock.json', changed: true } });
   });
 
   test('Should recreate the workflow from code and record its new id when the recorded id answers 404', async () => {
@@ -138,7 +183,7 @@ describe('deploy', () => {
 
     await run([workflow], n8n, fakeManaged({ 'crm-import': 'abc' }));
 
-    expect(n8n.calls).toEqual(['GET /api/v1/openapi.yml', 'GET /api/v1/workflows/abc', 'PUT /api/v1/workflows/abc']);
+    expect(n8n.calls).toEqual(['GET /api/v1/openapi.yml', 'GET /api/v1/workflows/abc', 'GET /api/v1/workflows/abc', 'PUT /api/v1/workflows/abc', 'GET /api/v1/workflows/abc']);
     expect(n8n.workflows[0]?.tags).toEqual(tags);
   });
 
@@ -199,7 +244,7 @@ describe('deploy', () => {
     expect(report.outcome).toBe('completed');
   });
 
-  test('Should leave the lock file untouched when it restores an archived workflow', async () => {
+  test('Should refresh the saved hash when it restores an archived workflow', async () => {
     const lock = fakeLockWriter({ entries: { crm: 'arc' } });
     const workflow = fakeLocalWorkflow('crm');
     const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(workflow, { id: 'arc', name: 'Old name', isArchived: true })] });
@@ -207,9 +252,9 @@ describe('deploy', () => {
     const report = await run([workflow], n8n, lock.managed(), lock);
 
     expect({ saves: lock.saves(), recorded: lock.recorded(), changed: report.lockFile.changed }).toEqual({
-      saves: 0,
+      saves: 1,
       recorded: { crm: 'arc' },
-      changed: false,
+      changed: true,
     });
   });
 
@@ -231,9 +276,11 @@ describe('deploy', () => {
     expect(n8n.calls).toEqual([
       'GET /api/v1/openapi.yml',
       'GET /api/v1/workflows/arc',
+      'GET /api/v1/workflows/arc',
       'POST /api/v1/workflows/arc/unarchive',
       'GET /api/v1/workflows/arc',
       'PUT /api/v1/workflows/arc',
+      'GET /api/v1/workflows/arc',
     ]);
     expect(n8n.workflows[0]).toMatchObject({ isArchived: false, name: 'Workflow crm' });
   });
@@ -428,7 +475,7 @@ describe('planDeploy', () => {
     const { workflows, instance, managed } = mixedSeed();
     const n8n = fakeN8n({ workflows: instance });
 
-    await planDeploy({ workflows, target: 'dev', credentials: [], client: n8n.client, nativeNodes: fakeNativeNodes().source, managed, progress: NO_PROGRESS });
+    await planDeploy({ workflows, draftHashes: saved_hashes(managed, instance), target: 'dev', credentials: [], client: n8n.client, nativeNodes: fakeNativeNodes().source, managed, progress: NO_PROGRESS });
 
     expect(n8n.calls).toEqual([
       'GET /api/v1/openapi.yml',
@@ -443,23 +490,23 @@ describe('planDeploy', () => {
     const { workflows, instance, managed } = mixedSeed();
     const n8n = fakeN8n({ workflows: instance });
 
-    const report = planToReport(await planDeploy({ workflows, target: 'dev', credentials: [], client: n8n.client, nativeNodes: fakeNativeNodes().source, managed, progress: NO_PROGRESS }));
+    const report = planToReport(await planDeploy({ workflows, draftHashes: saved_hashes(managed, instance), target: 'dev', credentials: [], client: n8n.client, nativeNodes: fakeNativeNodes().source, managed, progress: NO_PROGRESS }));
 
     expect(report.lockFile).toEqual({ path: 'boilerlift.lock.json', changed: true });
   });
 
-  test('Should say the lock file would not change when a dry run only updates recorded workflows', async () => {
+  test('Should show a lock file change when a dry run only updates recorded workflows', async () => {
     const workflow = fakeLocalWorkflow('a');
     const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(workflow, { id: 'ida', name: 'Old name' })] });
 
-    const report = planToReport(await planDeploy({ workflows: [workflow], target: 'dev', credentials: [], client: n8n.client, nativeNodes: fakeNativeNodes().source, managed: fakeManaged({ a: 'ida' }), progress: NO_PROGRESS }));
+    const report = planToReport(await planDeploy({ workflows: [workflow], target: 'dev', credentials: [], client: n8n.client, nativeNodes: fakeNativeNodes().source, managed: fakeManaged({ a: 'ida' }), draftHashes: saved_hashes(fakeManaged({ a: 'ida' }), n8n.workflows), progress: NO_PROGRESS }));
 
-    expect(report.lockFile.changed).toBe(false);
+    expect(report.lockFile.changed).toBe(true);
   });
 
   test('Should take exactly the planned actions when deploy runs on the same instance', async () => {
     const { workflows, instance, managed } = mixedSeed();
-    const planned = planToReport(await planDeploy({ workflows, target: 'dev', credentials: [], client: fakeN8n({ workflows: instance }).client, nativeNodes: fakeNativeNodes().source, managed, progress: NO_PROGRESS }));
+    const planned = planToReport(await planDeploy({ workflows, draftHashes: saved_hashes(managed, instance), target: 'dev', credentials: [], client: fakeN8n({ workflows: instance }).client, nativeNodes: fakeNativeNodes().source, managed, progress: NO_PROGRESS }));
 
     const deployed = await run(workflows, fakeN8n({ workflows: instance }), managed);
 

@@ -33,7 +33,7 @@ export async function planDeploy(input: DeployInput): Promise<DeployPlan> {
     return { ...stoppedPlan(error.kind === 'list-failed' ? describeFailure(error.failure) : error), ...checked.value };
   }
   const drafts = await readDrafts(resolved.value, managed, client, progress);
-  return { ...decideSteps(resolved.value, managed, drafts), ...checked.value };
+  return { ...decideSteps(resolved.value, managed, drafts, input), ...checked.value };
 }
 
 /** One GET per recorded workflow, in stable-name order, until a read fails in a way that stops the run. */

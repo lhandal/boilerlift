@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest';
 import { err, ok } from '#src/core/common/result';
 import { fakeStableName } from '#src/core/compile/workflow.fake';
-import { emptyLockFile, lockRemover, managedIds, parseLockFile, removedEntries, serializeLockFile, withEntry } from '#src/core/lock/lock-file';
+import { emptyLockFile, lockRemover, managedIds, parseLockFile, removedEntries, serializeLockFile, withEntry, withoutEntry } from '#src/core/lock/lock-file';
 import { LockFile } from '#src/core/lock/lock-file.model';
 import { FAKE_INSTANCE, fakeLockText, fakeManaged } from '#src/core/lock/lock-file.fake';
 import { fakeWorkflowId } from '#src/core/n8n/n8n.fake';
@@ -16,6 +16,24 @@ function parsed(text: string | undefined): LockFile {
 }
 
 describe('parseLockFile', () => {
+  test('Should reject an invalid hash when a saved record is damaged', () => {
+    const text = JSON.stringify({ version: 1, instances: { prod: { daily: { n8nId: 'abc', draftHash: 'invalid' } } } });
+
+    const lock = parseLockFile(text);
+
+    expect(lock).toMatchObject({ ok: false, error: { kind: 'invalid-shape' } });
+  });
+
+  test('Should preserve other draft hashes when one workflow is removed', () => {
+    const hash = 'a'.repeat(64);
+    const one = withEntry(emptyLockFile(), FAKE_INSTANCE, fakeStableName('a'), fakeWorkflowId('abc'), hash);
+    const both = withEntry(one, FAKE_INSTANCE, fakeStableName('b'), fakeWorkflowId('def'));
+
+    const saved = serializeLockFile(withoutEntry(parsed(serializeLockFile(both)), FAKE_INSTANCE, fakeStableName('b')));
+
+    expect(JSON.parse(saved)).toEqual({ version: 1, instances: { [FAKE_INSTANCE]: { a: { n8nId: 'abc', draftHash: hash } } } });
+  });
+
   test('Should read an empty record when there is no file', () => {
     const lock = parsed(undefined);
 

@@ -19,9 +19,8 @@ import { readDiffTargets } from '#src/core/diff/diff-targets';
 import { LOCK_FILE } from '#src/core/lock/lock-file';
 import { CREDENTIAL_LIST_SCOPE } from '#src/core/n8n/n8n-api';
 
-const DESCRIPTION = `Shows, node by node, how each workflow file of a target differs from its current n8n draft:
-the content the next lift deploy overwrites, so a change made in the n8n editor shows before a
-deploy replaces it. With a name (the stable name of a workflow file, or the n8n id
+const DESCRIPTION = `Shows, node by node, how each workflow file of a target differs from its current n8n draft.
+Review editor changes before deploying. With a name (the stable name of a workflow file, or the n8n id
 ./${LOCK_FILE} records for it), diffs that workflow only. Without one, shows every workflow
 that differs or is missing on the instance, then the counts.
 Each change shows where it is (node Slack: parameters.channel), then the n8n draft value after -

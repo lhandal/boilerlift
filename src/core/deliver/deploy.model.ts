@@ -1,7 +1,7 @@
 import { TargetProgress } from '#src/core/common/progress.model';
 import { CredentialEntry, MissingCredential } from '#src/core/compile/credential.model';
 import { LocalWorkflow, WorkflowContent, StableName } from '#src/core/compile/workflow.model';
-import { ApiFailure, N8nClient, N8nTag, WorkflowId } from '#src/core/n8n/n8n.model';
+import { ApiFailure, N8nClient, N8nTag, N8nWorkflow, WorkflowId } from '#src/core/n8n/n8n.model';
 import { NativeNodeSource } from '#src/core/native-nodes/native-nodes.model';
 
 export type DeployAction = 'created' | 'recreated' | 'updated' | 'skipped' | 'restored' | 'failed' | 'not-processed';
@@ -259,7 +259,7 @@ export type RunEnd =
 
 /**
  * The lock file of a report. `changed` is true when deploy wrote it, or for a dry run when deploy would write it:
- * some workflow is created or recreated.
+ * a workflow is saved.
  */
 export interface LockFileStatus {
   path: string;
@@ -283,6 +283,9 @@ export interface DeployInput {
   client: N8nClient;
   /** The ids the lock file records for this instance, by stable name (`managedIds`). The only managed workflows. */
   managed: Map<StableName, WorkflowId>;
+  instance?: string;
+  draftHashes?: ReadonlyMap<StableName, string>;
+  expectedDraft?: string;
   /** The target tag to add to every delivered workflow: the target's name. Absent when the target turns it off. */
   targetTag?: string;
   /** The name of the target: the hints name it. */
@@ -307,14 +310,10 @@ export type PlannedStep = { workflow: LocalWorkflow } & PlannedAction;
 export type DeployPlan = {
   /** Every local workflow, in stable-name order. Empty when the plan stopped before any workflow. */
   steps: PlannedStep[];
+  drafts: Map<StableName, N8nWorkflow>;
   warnings: DeployWarning[];
   /** The tags each workflow the plan read has on the instance, by stable name. A workflow it did not read has none. */
   tags: Map<StableName, N8nTag[]>;
-  /**
-   * The pins of each draft the plan read, by stable name, when the file has no `pinData` key and the draft has pins: an
-   * update sends them back, so they stay as they are.
-   */
-  keptPinData: Map<StableName, Record<string, unknown>>;
   /** Absent, both, when the plan stopped before the node check ended. */
   nodeCheck?: NodeCheck;
   nativeNodeCheck?: NativeNodeCheck;

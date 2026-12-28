@@ -5,6 +5,8 @@ import { WorkflowId } from '#src/core/n8n/n8n.model';
 /** One workflow in the lock file: the id n8n gave it when deploy created it. */
 export interface LockEntry {
   n8nId: WorkflowId;
+  /** absent in projects last deployed before draft protection */
+  draftHash?: string;
 }
 
 /**
@@ -32,7 +34,7 @@ export type LockFileError =
   | { kind: 'invalid-id'; detail: string };
 
 /**
- * A lock file save that failed after deploy created a workflow. It has the shape of the `lock-write-failed` member of
+ * A lock file save that failed after a workflow write. It has the shape of the `lock-write-failed` member of
  * `DeployError`, so deploy returns it as is.
  */
 export interface LockWriteError {
@@ -58,11 +60,11 @@ export interface LockStore {
 export type LockReader = Pick<LockStore, 'read'>;
 
 /**
- * Records the id of a workflow deploy has just created, under the instance it deploys to. Each call saves the whole
+ * Records the id and verified draft hash for this instance. Each call saves the whole
  * file, so the record never lags behind the instance by more than the workflow that failed to be recorded.
  */
 export interface LockWriter {
-  record(stableName: StableName, id: WorkflowId): Promise<Result<void, LockWriteError>>;
+  record(stableName: StableName, id: WorkflowId, draftHash?: string): Promise<Result<void, LockWriteError>>;
 }
 
 /**

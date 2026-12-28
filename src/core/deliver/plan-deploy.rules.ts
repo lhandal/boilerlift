@@ -1,7 +1,8 @@
 import { LocalWorkflow, StableName } from '#src/core/compile/workflow.model';
 import { Result, err, ok } from '#src/core/common/result';
 import { describeFailure, draftsUnsupported, isFatal, runEnd } from '#src/core/deliver/deploy-failure';
-import { ApiSpec, DeployError, DeployPlan, DeployWarning, PlannedStep } from '#src/core/deliver/deploy.model';
+import { ApiSpec, DeployError, DeployInput, DeployPlan, DeployWarning, PlannedStep } from '#src/core/deliver/deploy.model';
+import { draft_hash, review_hash } from '#src/core/deliver/draft.rules';
 import { isSameContent, isSamePinData } from '#src/core/deliver/normalize';
 import { DRAFT_PARAM, n8nVersionOf } from '#src/core/n8n/n8n-api';
 import { ApiAnswer, ApiFailure, N8nTag, N8nWorkflow, WorkflowId } from '#src/core/n8n/n8n.model';
@@ -22,7 +23,7 @@ export function decideSpec(spec: Result<ApiAnswer<string>, ApiFailure>): Result<
 
 /** A plan that stopped on `error` before any workflow. */
 export function stoppedPlan(error: DeployError): DeployPlan {
-  return { steps: [], warnings: [], tags: new Map(), keptPinData: new Map(), ...runEnd([], error) };
+  return { steps: [], drafts: new Map(), warnings: [], tags: new Map(), ...runEnd([], error) };
 }
 
 /** Whether a failed draft read stops the plan: the workflows after it are not read. A 404 or another HTTP error does not. */
@@ -35,21 +36,17 @@ export function byStableName(workflows: LocalWorkflow[]): LocalWorkflow[] {
   return [...workflows].sort((a, b) => a.stableName.localeCompare(b.stableName));
 }
 
-/**
- * Decides each workflow's action from the draft reads, in stable-name order. A workflow with no recorded id is
- * `created`; a recorded id that answered 404 is `recreated`; an archived draft is `restored`, with a warning; a draft
- * with the same content (and the same pin data, when the file has a `pinData` key) is `skipped`, another one `updated`. A failed read fails that workflow; when the failure stops
- * the run, every workflow after it is `not-processed`, as is a recorded workflow with no read.
- */
+// refuse unreviewed changes before planning an update or restore
 export function decideSteps(
   workflows: LocalWorkflow[],
   managed: ReadonlyMap<StableName, WorkflowId>,
   drafts: ReadonlyMap<StableName, Result<ApiAnswer<N8nWorkflow>, ApiFailure>>,
+  { draftHashes, expectedDraft, instance = '' }: Pick<DeployInput, 'draftHashes' | 'expectedDraft' | 'instance'> = {},
 ): DeployPlan {
+  const originals = new Map<StableName, N8nWorkflow>();
   const warnings: DeployWarning[] = [];
   const steps: PlannedStep[] = [];
   const tags = new Map<StableName, N8nTag[]>();
-  const kept = new Map<StableName, Record<string, unknown>>();
   let fatal: DeployError | undefined;
   for (const workflow of byStableName(workflows)) {
     if (fatal !== undefined) {
@@ -58,6 +55,10 @@ export function decideSteps(
     }
     const id = managed.get(workflow.stableName);
     if (id === undefined) {
+      if (expectedDraft !== undefined) {
+        steps.push(missing_draft(workflow));
+        continue;
+      }
       steps.push({ workflow, action: 'created' });
       continue;
     }
@@ -67,22 +68,34 @@ export function decideSteps(
       continue;
     }
     if (draft.ok) {
-      tags.set(workflow.stableName, draft.value.body.tags);
-      if (draft.value.body.isArchived) {
+      const { body, call } = draft.value;
+      const same = isSameContent(workflow, body) && isSamePinData(workflow, body);
+      const expected = expectedDraft ?? draftHashes?.get(workflow.stableName);
+      const current = expectedDraft === undefined ? draft_hash(body) : review_hash(instance, workflow.stableName, body);
+      if (body.id !== id) {
+        steps.push(failedStep(workflow, { kind: 'workflow-failed', call, detail: 'n8n returned a different workflow id', hint: 'Check the target and its workflow id' }, id));
+        continue;
+      }
+      if ((!same || body.isArchived || expectedDraft !== undefined) && current !== expected) {
+        steps.push(failedStep(workflow, {
+          kind: 'workflow-failed', call,
+          detail: expected === undefined ? 'no saved draft hash for this workflow' : 'draft changed since the last deploy or review',
+          hint: `Run lift diff and review the draft in n8n, including settings. After reconciling, use --expect-draft ${workflow.stableName}:${review_hash(instance, workflow.stableName, body)} on this target`,
+        }, id));
+        continue;
+      }
+      originals.set(workflow.stableName, body);
+      tags.set(workflow.stableName, body.tags);
+      if (body.isArchived) {
         warnings.push({ kind: 'restored', stableName: workflow.stableName, id });
         steps.push({ workflow, action: 'restored', id });
       } else {
-        const { body } = draft.value;
-        const same = isSameContent(workflow, body) && isSamePinData(workflow, body);
         steps.push({ workflow, action: same ? 'skipped' : 'updated', id });
-        if (workflow.pinData === undefined && body.pinData !== undefined) {
-          kept.set(workflow.stableName, body.pinData);
-        }
       }
       continue;
     }
     if (draft.error.kind === 'http-error' && draft.error.status === 404) {
-      steps.push({ workflow, action: 'recreated', previousId: id });
+      steps.push(expectedDraft === undefined ? { workflow, action: 'recreated', previousId: id } : missing_draft(workflow));
       continue;
     }
     const error = describeFailure(draft.error);
@@ -91,7 +104,14 @@ export function decideSteps(
       fatal = error;
     }
   }
-  return { steps, warnings, tags, keptPinData: kept, ...runEnd(steps, fatal) };
+  return { steps, warnings, tags, drafts: originals, ...runEnd(steps, fatal) };
+}
+
+function missing_draft(workflow: LocalWorkflow): PlannedStep {
+  return failedStep(workflow, {
+    kind: 'workflow-failed', call: 'check reviewed draft', detail: 'the reviewed workflow is missing',
+    hint: 'Check the target and lock file before deploying',
+  });
 }
 
 function failedStep(workflow: LocalWorkflow, { call, detail, hint }: DeployError, id?: WorkflowId): PlannedStep {

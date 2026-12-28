@@ -1,3 +1,4 @@
+import { saved_lock } from '#src/core/deliver/draft.fake';
 import { describe, expect, test } from 'vitest';
 import { fakeProgress } from '#src/core/common/progress.fake';
 import { fakeCredentialEntry, fakeWorkflowFileUsing } from '#src/core/compile/credential.fake';
@@ -204,7 +205,7 @@ describe('deliverTargets', () => {
 
     await deliverTargets(
       { sources: sources({ './workflows': [EXPORTED] }), targets: [fakeConnectedTarget('dev', n8n.client)], mode: 'deploy' },
-      { nativeNodes: fakeNativeNodes().source, lock: fakeLockStore({ text: fakeLockText({ 'invoice-sync': 'abc' }) }).store, progress: fakeProgress().progress },
+      { nativeNodes: fakeNativeNodes().source, lock: fakeLockStore({ text: saved_lock({ 'invoice-sync': 'abc' }, n8n.workflows) }).store, progress: fakeProgress().progress },
     );
 
     expect(n8n.workflows.map(({ nodes }) => nodes)).toEqual([[EXPORTED_NODE]]);

@@ -4,16 +4,7 @@ import { LockWriter } from '#src/core/lock/lock-file.model';
 import { planDeploy } from '#src/core/deliver/plan-deploy';
 import { addTargetTag, previewTargetTag } from '#src/core/deliver/target-tag';
 
-/**
- * Delivers the local workflows to the instance: `planDeploy`, then `applyPlan`, then `addTargetTag` when the target
- * keeps its tag. Every read is done before the first write, but the one a restore makes after it unarchives the
- * workflow (ADR 0004). Workflows are found by the ids the lock file records (ADR 0009), never by a tag. New ones, and
- * recorded ones the instance no longer has, are created (never published) and their ids recorded with `lock`; changed
- * ones are updated as drafts (`publishIfActive=false`); unchanged ones are skipped; archived ones are unarchived and
- * updated as drafts. A failure on one workflow fails only that workflow. An unreachable instance, a rejected key or a
- * lock file that cannot be written stops the rest. The target tag is display-only (ADR 0014): a failure to add it is a
- * warning.
- */
+// plan first, then recheck each existing draft and verify each saved workflow
 export async function deploy(input: DeployInput, lock: LockWriter): Promise<DeployReport> {
   const plan = await planDeploy(input);
   const report = await applyPlan(plan, input.client, lock, input.progress);

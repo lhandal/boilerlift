@@ -1,11 +1,13 @@
+import { isDeepStrictEqual } from 'node:util';
 import { TargetProgress } from '#src/core/common/progress.model';
 import { LocalWorkflow } from '#src/core/compile/workflow.model';
 import { describeFailure, isFatal, runEnd } from '#src/core/deliver/deploy-failure';
 import { DeployError, DeployPlan, DeployReport, DeployResult, PlannedStep, ResultAction } from '#src/core/deliver/deploy.model';
+import { draft_hash } from '#src/core/deliver/draft.rules';
 import { isSameContent, isSamePinData } from '#src/core/deliver/normalize';
 import { LOCK_FILE } from '#src/core/lock/lock-file';
 import { LockWriter } from '#src/core/lock/lock-file.model';
-import { ApiAnswer, ApiFailure, N8nClient, N8nWorkflowBody, WorkflowId } from '#src/core/n8n/n8n.model';
+import { N8nClient, N8nWorkflow, N8nWorkflowBody, WorkflowId } from '#src/core/n8n/n8n.model';
 import { Result, err, ok } from '#src/core/common/result';
 
 type WriteStep = Extract<PlannedStep, { action: 'created' | 'recreated' | 'updated' | 'restored' }>;
@@ -14,14 +16,10 @@ type WriteStep = Extract<PlannedStep, { action: 'created' | 'recreated' | 'updat
 interface WriteFailure {
   error: DeployError;
   id?: WorkflowId;
+  recorded?: boolean;
 }
 
-/**
- * Runs the writes of a plan. A plan stopped by a fatal failure writes nothing: the workflows it would have written
- * are reported `not-processed`. Skipped and failed workflows make no call. A created or recreated workflow has its id
- * recorded with `lock` right away; a record that fails stops the run. Each write returns its failure, so a throw from
- * here is a bug.
- */
+// apply only a valid plan and save each verified draft hash immediately
 export async function applyPlan(plan: DeployPlan, client: N8nClient, lock: LockWriter, progress: TargetProgress): Promise<DeployReport> {
   if (plan.error !== undefined) {
     const steps = plan.steps.map((step): PlannedStep => (isWrite(step) ? { workflow: step.workflow, action: 'not-processed' } : step));
@@ -30,6 +28,7 @@ export async function applyPlan(plan: DeployPlan, client: N8nClient, lock: LockW
   const starting = progress.pass('deploy', plan.steps.filter(isWrite).length);
   const results: DeployResult[] = [];
   let fatal: DeployError | undefined;
+  let recorded = false;
   for (const step of plan.steps) {
     if (fatal !== undefined) {
       results.push(result(step.workflow, { action: 'not-processed' }));
@@ -40,11 +39,13 @@ export async function applyPlan(plan: DeployPlan, client: N8nClient, lock: LockW
       continue;
     }
     starting(step.workflow.stableName);
-    const written = await write(client, lock, step, plan.keptPinData.get(step.workflow.stableName));
+    const written = await write(client, lock, step, plan.drafts.get(step.workflow.stableName));
     if (written.ok) {
+      recorded = true;
       results.push(written.value);
       continue;
     }
+    recorded ||= written.error.recorded === true;
     const { error } = written.error;
     const id = written.error.id ?? ('id' in step ? step.id : undefined);
     results.push(failed(step.workflow, error, id));
@@ -52,7 +53,6 @@ export async function applyPlan(plan: DeployPlan, client: N8nClient, lock: LockW
       fatal = error;
     }
   }
-  const recorded = results.some(({ action }) => action === 'created' || action === 'recreated');
   return {
     results,
     warnings: plan.warnings,
@@ -65,10 +65,10 @@ export async function applyPlan(plan: DeployPlan, client: N8nClient, lock: LockW
 
 /**
  * The report a plan stands for, without the data apply needs. A dry run returns it: the lock file would change when
- * some workflow would be created or recreated.
+ * the plan would record a new id or draft hash.
  */
-export function planToReport({ steps, warnings, tags: _tags, keptPinData: _keptPinData, ...end }: DeployPlan): DeployReport {
-  const changed = end.error === undefined && steps.some(({ action }) => action === 'created' || action === 'recreated');
+export function planToReport({ steps, warnings, tags: _tags, drafts: _drafts, ...end }: DeployPlan): DeployReport {
+  const changed = end.error === undefined && steps.some(isWrite);
   return { results: steps.map(resultOf), warnings, lockFile: { path: LOCK_FILE, changed }, ...end };
 }
 
@@ -76,82 +76,122 @@ function isWrite(step: PlannedStep): step is WriteStep {
   return step.action === 'created' || step.action === 'recreated' || step.action === 'updated' || step.action === 'restored';
 }
 
-/** Runs one write. `keptPins` are the draft's pins, sent back on update when the file has no `pinData` key. */
 async function write(
   client: N8nClient,
   lock: LockWriter,
   step: WriteStep,
-  keptPins: Record<string, unknown> | undefined,
+  original: N8nWorkflow | undefined,
 ): Promise<Result<DeployResult, WriteFailure>> {
   const { workflow } = step;
   switch (step.action) {
   case 'created':
-    return create(client, lock, workflow, (id) => ({ action: 'created', id }));
   case 'recreated': {
-    const { previousId } = step;
-    return create(client, lock, workflow, (id) => ({ action: 'recreated', previousId, id }));
+    const created = await client.createWorkflow(bodyOf(workflow));
+    if (!created.ok) {
+      return err({ error: describeFailure(created.error) });
+    }
+    const { id } = created.value.body;
+    const action = step.action === 'created' ? { action: step.action, id } : { action: step.action, previousId: step.previousId, id };
+    return record_draft(client, lock, workflow, action);
   }
-  case 'updated': {
-    const updated = failureOf(await client.updateWorkflow(step.id, bodyOf(workflow, keptPins)));
-    return updated === undefined ? ok(result(workflow, { action: 'updated', id: step.id })) : err({ error: updated });
-  }
+  case 'updated':
   case 'restored': {
-    const restored = await restore(client, workflow, step.id);
-    return restored.ok ? restored : err({ error: restored.error });
+    if (original === undefined) {
+      throw new Error('Missing planned draft');
+    }
+    const saved = await update_draft(client, workflow, original);
+    if (!saved.ok) {
+      return err({ error: saved.error });
+    }
+    return record_draft(client, lock, workflow, { action: step.action, id: step.id }, saved.value);
   }
   }
 }
 
-/** Creates the workflow from code, then records its new id in the lock file. */
-async function create(
+function conflict(call: string, detail: string): DeployError {
+  return { kind: 'workflow-failed', call, detail, hint: 'Check the draft in n8n and run lift diff before trying again' };
+}
+
+async function current_draft(client: N8nClient, original: N8nWorkflow, archived: boolean): Promise<Result<N8nWorkflow, DeployError>> {
+  const read = await client.getWorkflow(original.id);
+  if (!read.ok) {
+    return err(describeFailure(read.error));
+  }
+  const { body, call } = read.value;
+  if (draft_hash(body) !== draft_hash({ ...original, isArchived: archived }) ||
+    (original.isArchived === archived && original.versionCounter !== body.versionCounter)) {
+    return err(conflict(call, 'draft changed during deploy. The draft content was left alone'));
+  }
+  return ok(body);
+}
+
+// recheck just before each mutation, including both sides of an unarchive
+async function update_draft(client: N8nClient, workflow: LocalWorkflow, original: N8nWorkflow): Promise<Result<N8nWorkflow | undefined, DeployError>> {
+  let current = await current_draft(client, original, original.isArchived);
+  if (!current.ok) {
+    return current;
+  }
+  if (original.isArchived) {
+    const unarchived = await client.unarchiveWorkflow(original.id);
+    if (!unarchived.ok) {
+      const error = describeFailure(unarchived.error);
+      return unarchived.error.kind !== 'http-error' ? err(error) : err({
+        ...error, kind: 'workflow-failed',
+        hint: 'Unarchive the workflow in the n8n editor, or give the API key the workflow:delete scope, then run deploy again',
+      });
+    }
+    current = await current_draft(client, original, false);
+    if (!current.ok) {
+      return current;
+    }
+    if (isSameContent(workflow, current.value) && isSamePinData(workflow, current.value)) {
+      return ok(undefined);
+    }
+  }
+  const updated = await client.updateWorkflow(original.id, bodyOf(workflow, current.value.pinData));
+  if (!updated.ok) {
+    return err(describeFailure(updated.error));
+  }
+  if (updated.value.body.id !== original.id) {
+    return err(conflict(updated.value.call, 'n8n returned a different id after the update'));
+  }
+  return ok(current.value);
+}
+
+// record the actual saved content, including server defaults
+async function record_draft(
   client: N8nClient,
   lock: LockWriter,
   workflow: LocalWorkflow,
-  action: (id: WorkflowId) => ResultAction,
+  action: ResultAction & { id: WorkflowId },
+  previous?: N8nWorkflow,
 ): Promise<Result<DeployResult, WriteFailure>> {
-  const created = await client.createWorkflow(bodyOf(workflow));
-  if (!created.ok) {
-    return err({ error: describeFailure(created.error) });
-  }
-  const { id } = created.value.body;
-  const recorded = await lock.record(workflow.stableName, id);
-  return recorded.ok ? ok(result(workflow, action(id))) : err({ error: recorded.error, id });
-}
-
-/**
- * Unarchives the workflow, then reads it and updates it when it differs. That read follows a write by nature. It
- * reports `restored` even when the content matched.
- */
-async function restore(client: N8nClient, workflow: LocalWorkflow, id: WorkflowId): Promise<Result<DeployResult, DeployError>> {
-  const unarchived = await client.unarchiveWorkflow(id);
-  if (!unarchived.ok) {
-    const error = describeFailure(unarchived.error);
-    if (unarchived.error.kind !== 'http-error') {
-      return err(error);
-    }
-    return err({
-      ...error,
-      kind: 'workflow-failed',
-      hint: 'Unarchive the workflow in the n8n editor, or give the API key the workflow:delete scope, then run deploy again',
-    });
-  }
-  const draft = await client.getWorkflow(id);
-  if (!draft.ok) {
-    return err(describeFailure(draft.error));
-  }
-  const { body } = draft.value;
-  if (!isSameContent(workflow, body) || !isSamePinData(workflow, body)) {
-    const updated = failureOf(await client.updateWorkflow(id, bodyOf(workflow, body.pinData)));
-    if (updated !== undefined) {
-      return err(updated);
+  const { id } = action;
+  const read = await client.getWorkflow(id);
+  const saved = read.ok ? read.value.body : undefined;
+  const concurrent = previous?.versionCounter !== undefined && saved?.versionCounter !== undefined &&
+    saved.versionCounter !== previous.versionCounter + 1;
+  const record_id = action.action === 'created' || action.action === 'recreated';
+  const kept_pins = workflow.pinData !== undefined || isDeepStrictEqual(saved?.pinData ?? {}, previous?.pinData ?? {});
+  const verified = saved !== undefined && !concurrent && !saved.isArchived && saved.id === id &&
+    kept_pins && isSameContent(workflow, saved) && isSamePinData(workflow, saved);
+  if (verified || record_id) {
+    // keep the new id even on an uncertain readback to avoid duplicate creation
+    const recorded = await lock.record(workflow.stableName, id, verified ? draft_hash(saved) : undefined);
+    if (!recorded.ok) {
+      return err({ error: recorded.error, id });
     }
   }
-  return ok(result(workflow, { action: 'restored', id }));
-}
-
-/** The deploy failure of a call that failed, or `undefined` when it went through. */
-function failureOf(answer: Result<ApiAnswer<unknown>, ApiFailure>): DeployError | undefined {
-  return answer.ok ? undefined : describeFailure(answer.error);
+  if (!read.ok) {
+    return err({ error: describeFailure(read.error), id, recorded: record_id });
+  }
+  if (!verified) {
+    const detail = concurrent
+      ? 'Unexpected revision after the write. Another edit may have been overwritten. Check n8n version history before retrying'
+      : 'n8n accepted the write but the saved draft could not be verified';
+    return err({ error: conflict(read.value.call, detail), id, recorded: record_id });
+  }
+  return ok(result(workflow, action));
 }
 
 /**

@@ -1,3 +1,4 @@
+import { saved_hashes } from '#src/core/deliver/draft.fake';
 import { describe, expect, test } from 'vitest';
 import { fakeLocalWorkflow } from '#src/core/compile/workflow.fake';
 import { LocalWorkflow, StableName } from '#src/core/compile/workflow.model';
@@ -21,6 +22,11 @@ function failed(failure: ApiFailure): Result<ApiAnswer<N8nWorkflow>, ApiFailure>
 
 function drafts(entries: Record<string, Result<ApiAnswer<N8nWorkflow>, ApiFailure>>): Map<StableName, Result<ApiAnswer<N8nWorkflow>, ApiFailure>> {
   return new Map(Object.entries(entries).map(([name, read]): [StableName, Result<ApiAnswer<N8nWorkflow>, ApiFailure>] => [fakeLocalWorkflow(name).stableName, read]));
+}
+
+function with_saved_drafts(...[local, managed, reads]: Parameters<typeof decideSteps>): DeployPlan {
+  const previous = [...reads.values()].flatMap((read) => read.ok ? [read.value.body] : []);
+  return decideSteps(local, managed, reads, { draftHashes: saved_hashes(new Map(managed), previous) });
 }
 
 function actions(plan: DeployPlan): string[][] {
@@ -76,7 +82,7 @@ describe('decideSteps', () => {
       gone: failed(httpError('GET /api/v1/workflows/idg', 404)),
     });
 
-    const plan = decideSteps([fakeLocalWorkflow('new'), fakeLocalWorkflow('gone'), changed, same, archived], managed, reads);
+    const plan = with_saved_drafts([fakeLocalWorkflow('new'), fakeLocalWorkflow('gone'), changed, same, archived], managed, reads);
 
     expect(actions(plan)).toEqual([
       ['archived', 'restored'],
@@ -91,7 +97,7 @@ describe('decideSteps', () => {
   test('Should warn that a workflow is restored when its recorded draft is archived', () => {
     const workflow = fakeLocalWorkflow('a');
 
-    const plan = decideSteps([workflow], fakeManaged({ a: 'ida' }), drafts({ a: draft(fakeN8nWorkflow(workflow, { id: 'ida', isArchived: true })) }));
+    const plan = with_saved_drafts([workflow], fakeManaged({ a: 'ida' }), drafts({ a: draft(fakeN8nWorkflow(workflow, { id: 'ida', isArchived: true })) }));
 
     expect(plan.warnings).toEqual([{ kind: 'restored', stableName: 'a', id: 'ida' }]);
   });
@@ -100,13 +106,13 @@ describe('decideSteps', () => {
     const workflow = fakeLocalWorkflow('a');
     const instance = fakeN8nWorkflow(workflow, { id: 'ida', name: 'Old name' });
 
-    const plan = decideSteps([workflow], fakeManaged({ a: 'ida' }), drafts({ a: draft(instance) }));
+    const plan = with_saved_drafts([workflow], fakeManaged({ a: 'ida' }), drafts({ a: draft(instance) }));
 
     expect(plan.tags.get(workflow.stableName)).toEqual(instance.tags);
   });
 
   test('Should fail only that workflow and end partial when its read answers another HTTP error', () => {
-    const plan = decideSteps(names('a', 'b'), fakeManaged({ a: 'ida' }), drafts({ a: failed(httpError('GET /api/v1/workflows/ida', 500)) }));
+    const plan = with_saved_drafts(names('a', 'b'), fakeManaged({ a: 'ida' }), drafts({ a: failed(httpError('GET /api/v1/workflows/ida', 500)) }));
 
     expect(actions(plan)).toEqual([
       ['a', 'failed'],
@@ -118,7 +124,7 @@ describe('decideSteps', () => {
   test('Should mark every workflow after a failed read not-processed and stop when the instance cannot be reached', () => {
     const managed = fakeManaged({ a: 'ida', b: 'idb' });
 
-    const plan = decideSteps(names('a', 'b', 'c'), managed, drafts({ a: failed(unreachable('GET /api/v1/workflows/ida', 'connection reset')) }));
+    const plan = with_saved_drafts(names('a', 'b', 'c'), managed, drafts({ a: failed(unreachable('GET /api/v1/workflows/ida', 'connection reset')) }));
 
     expect(actions(plan)).toEqual([
       ['a', 'failed'],
@@ -132,7 +138,7 @@ describe('decideSteps', () => {
     const workflow = fakeLocalWorkflow('pinned', { pinData: { Start: [{ json: { id: 2 } }] } });
     const reads = drafts({ pinned: draft(fakeN8nWorkflow(workflow, { id: 'idp', pinData: { Start: [{ json: { id: 1 } }] } })) });
 
-    const plan = decideSteps([workflow], fakeManaged({ pinned: 'idp' }), reads);
+    const plan = with_saved_drafts([workflow], fakeManaged({ pinned: 'idp' }), reads);
 
     expect(actions(plan)).toEqual([['pinned', 'updated']]);
   });
@@ -141,7 +147,7 @@ describe('decideSteps', () => {
     const workflow = fakeLocalWorkflow('plain');
     const reads = drafts({ plain: draft(fakeN8nWorkflow(workflow, { id: 'idp', pinData: { Start: [{ json: {} }] } })) });
 
-    const plan = decideSteps([workflow], fakeManaged({ plain: 'idp' }), reads);
+    const plan = with_saved_drafts([workflow], fakeManaged({ plain: 'idp' }), reads);
 
     expect(actions(plan)).toEqual([['plain', 'skipped']]);
   });
@@ -151,7 +157,7 @@ describe('decideSteps', () => {
     const { pinData: _pinData, ...unpinned } = fakeN8nWorkflow(workflow, { id: 'ide' });
     const reads = drafts({ empty: draft(unpinned) });
 
-    const plan = decideSteps([workflow], fakeManaged({ empty: 'ide' }), reads);
+    const plan = with_saved_drafts([workflow], fakeManaged({ empty: 'ide' }), reads);
 
     expect(actions(plan)).toEqual([['empty', 'skipped']]);
   });
@@ -161,13 +167,13 @@ describe('decideSteps', () => {
     const pinData = { Start: [{ json: {} }] };
     const reads = drafts({ plain: draft(fakeN8nWorkflow(fakeLocalWorkflow('plain'), { id: 'idp', pinData })) });
 
-    const plan = decideSteps([workflow], fakeManaged({ plain: 'idp' }), reads);
+    const plan = with_saved_drafts([workflow], fakeManaged({ plain: 'idp' }), reads);
 
-    expect(plan.keptPinData).toEqual(new Map([['plain', pinData]]));
+    expect(plan.drafts.get(workflow.stableName)?.pinData).toEqual(pinData);
   });
 
   test('Should mark a recorded workflow not-processed when it has no read', () => {
-    const plan = decideSteps(names('a'), fakeManaged({ a: 'ida' }), drafts({}));
+    const plan = with_saved_drafts(names('a'), fakeManaged({ a: 'ida' }), drafts({}));
 
     expect(actions(plan)).toEqual([['a', 'not-processed']]);
   });

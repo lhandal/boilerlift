@@ -1,3 +1,4 @@
+import { saved_hashes } from '#src/core/deliver/draft.fake';
 import { describe, expect, test } from 'vitest';
 import { NO_PROGRESS } from '#src/core/common/progress';
 import { fakeCredentialEntry, fakeLocalWorkflowUsing } from '#src/core/compile/credential.fake';
@@ -15,7 +16,7 @@ const LIST_CALL = 'GET /api/v1/credentials';
 
 /** Deploys `workflows` to target `prod` on `n8n`, resolving markers through `credentials`. */
 function run(workflows: LocalWorkflow[], n8n: FakeN8n, credentials: CredentialEntry[], managed = fakeManaged()): Promise<DeployReport> {
-  return deploy({ workflows, target: 'prod', credentials, client: n8n.client, nativeNodes: fakeNativeNodes().source, managed, progress: NO_PROGRESS }, fakeLockWriter().writer);
+  return deploy({ workflows, draftHashes: saved_hashes(managed, n8n.workflows), target: 'prod', credentials, client: n8n.client, nativeNodes: fakeNativeNodes().source, managed, progress: NO_PROGRESS }, fakeLockWriter().writer);
 }
 
 /** The `credentials` of the first node of the workflow named `name` on the instance. */

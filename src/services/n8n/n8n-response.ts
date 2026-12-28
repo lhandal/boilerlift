@@ -304,7 +304,16 @@ function parseWorkflow(value: unknown): N8nWorkflow | undefined {
     return undefined;
   }
   const list: unknown[] = nodes;
-  return { ...summary, nodes: list, connections, settings, ...(pinData === undefined ? {} : { pinData }) };
+  const { nodeGroups, description, versionCounter } = value;
+  if (nodeGroups != null && !Array.isArray(nodeGroups)) {
+    return undefined;
+  }
+  return {
+    ...summary, nodes: list, connections, settings, ...(pinData === undefined ? {} : { pinData }),
+    ...(nodeGroups == null ? {} : { nodeGroups }),
+    ...(typeof description === 'string' ? { description } : {}),
+    ...(typeof versionCounter === 'number' ? { versionCounter } : {}),
+  };
 }
 
 function parseList<T>(value: unknown, parse: (item: unknown) => T | undefined): T[] | undefined {

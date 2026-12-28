@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
+import { LOCK_FILE } from '#src/core/lock/lock-file';
+import { acquire_deploy } from '#src/services/fs/deploy-lock';
 import { join, resolve } from 'node:path';
 import { CommandContext, ProgressOutput } from '#src/cli/cli.model';
 import { onProcessStop } from '#src/cli/process-stop';
@@ -41,6 +43,7 @@ export function nodeContext(cwd: string): CommandContext {
     loadWorkflowFiles: (dir) => loadWorkflowFiles(cwd, dir),
     loadSmokeFiles: (dir) => loadSmokeFiles(cwd, dir),
     readLockFile: (path) => readLockFile(resolve(cwd, path)),
+    acquire_deploy: (instances) => acquire_deploy(homedir(), resolve(cwd, LOCK_FILE), instances),
     writeLockFile: (path, text) => writeTextFile(resolve(cwd, path), text),
     loadCredentialsFiles: (dir) => loadCredentialsFiles(cwd, dir),
     writeCredentialsFile: (path, text) => writeTextFileInFolder(resolve(cwd, path), text),

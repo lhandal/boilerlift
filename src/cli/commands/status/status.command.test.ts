@@ -74,7 +74,7 @@ describe('statusCommand', () => {
       stdout: [
         'lift status · dev (https://n8n.example.com)',
         '',
-        '~ crm-import    differs from n8n — next deploy overwrites the n8n draft  https://n8n.example.com/workflow/crm1',
+        '~ crm-import    differs from n8n — review the draft before deploying  https://n8n.example.com/workflow/crm1',
         '  → lift deploy',
         '^ daily-report  draft not yet published  https://n8n.example.com/workflow/rep1',
         '  → lift publish daily-report',

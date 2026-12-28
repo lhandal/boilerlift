@@ -52,11 +52,14 @@ export function parseLockFile(text: string | undefined): Result<LockFile, LockFi
       if (!isRecord(rawEntry)) {
         return err({ kind: 'invalid-shape', detail: `"${name}" under "${instance}" must be an object with an "n8nId"` });
       }
-      const { n8nId } = rawEntry;
+      const { n8nId, draftHash } = rawEntry;
+      if (draftHash !== undefined && (typeof draftHash !== 'string' || !/^[0-9a-f]{64}$/.test(draftHash))) {
+        return err({ kind: 'invalid-shape', detail: `"${name}" under "${instance}" has an invalid draftHash` });
+      }
       if (!isWorkflowId(n8nId)) {
         return err({ kind: 'invalid-id', detail: `"${name}" under "${instance}" must have a non-empty string "n8nId"` });
       }
-      entries.set(name, { n8nId });
+      entries.set(name, { n8nId, ...(draftHash === undefined ? {} : { draftHash }) });
     }
     instances.set(instance, entries);
   }
@@ -75,10 +78,10 @@ export function managedIds(lock: LockFile, instance: string): Map<StableName, Wo
 }
 
 /** `lock` with `stableName` on `instance` set to `id`. `lock` itself is left unchanged. */
-export function withEntry(lock: LockFile, instance: string, stableName: StableName, id: WorkflowId): LockFile {
+export function withEntry(lock: LockFile, instance: string, stableName: StableName, id: WorkflowId, draftHash?: string): LockFile {
   const instances = new Map(lock.instances);
   const entries = new Map(instances.get(instance));
-  entries.set(stableName, { n8nId: id });
+  entries.set(stableName, { n8nId: id, ...(draftHash === undefined ? {} : { draftHash }) });
   instances.set(instance, entries);
   return { version: lock.version, instances };
 }
@@ -123,7 +126,7 @@ export function serializeLockFile(lock: LockFile): string {
   const instances = Object.fromEntries(
     sortedEntries(lock.instances).map(([instance, entries]) => [
       instance,
-      Object.fromEntries(sortedEntries(entries).map(([name, { n8nId }]) => [name, { n8nId }])),
+      Object.fromEntries(sortedEntries(entries).map(([name, { n8nId, draftHash }]) => [name, { n8nId, draftHash }])),
     ]),
   );
   return `${JSON.stringify({ version: lock.version, instances }, null, 2)}\n`;
@@ -131,7 +134,7 @@ export function serializeLockFile(lock: LockFile): string {
 
 /**
  * A `LockWriter` that records each id under `instance` in `lock`, and saves the whole file with `save` on each call.
- * A save that fails stops the run (`lock-write-failed`): the error names the created id and how to record it by hand.
+ * A save that fails stops the run (`lock-write-failed`): the error identifies the affected workflow.
  */
 export function lockWriter(
   lock: LockFile,
@@ -140,15 +143,16 @@ export function lockWriter(
 ): LockWriter {
   let current = lock;
   return {
-    record: async (stableName, id): Promise<Result<void, LockWriteError>> => {
-      const next = withEntry(current, instance, stableName, id);
+    record: async (stableName, id, draftHash): Promise<Result<void, LockWriteError>> => {
+      const updating = current.instances.get(instance)?.get(stableName)?.n8nId === id;
+      const next = withEntry(current, instance, stableName, id, draftHash);
       const saved = await save(serializeLockFile(next));
       if (!saved.ok) {
         return err({
           kind: 'lock-write-failed',
           call: `write ${LOCK_FILE}`,
-          detail: `workflow ${id} was created for ${stableName}, but ${LOCK_FILE} could not be written: ${saved.error.reason}`,
-          hint: `Add "${stableName}": { "n8nId": "${id}" } under "${instance}" in ${LOCK_FILE} by hand and commit it, then run deploy again`,
+          detail: `workflow ${id} was ${updating ? 'updated' : 'created'} for ${stableName}, but ${LOCK_FILE} could not be written: ${saved.error.reason}`,
+          hint: updating ? `Review the saved draft with lift diff before retrying. Check write access to ${LOCK_FILE}` : `Add "${stableName}": { "n8nId": "${id}" } under "${instance}" in ${LOCK_FILE} by hand and commit it, then run deploy again`,
         });
       }
       current = next;

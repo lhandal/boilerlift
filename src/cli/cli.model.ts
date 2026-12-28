@@ -246,6 +246,7 @@ export interface CommandContext {
   loadSmokeFiles(dir: string): Promise<SmokeFile[]>;
   /** Raw text of the lock file at `path`, relative to the current folder, or `undefined` when there is no file. */
   readLockFile(path: string): Promise<string | undefined>;
+  acquire_deploy(instances: readonly string[]): Promise<Result<() => Promise<void>, { reason: string }>>;
   /**
    * Writes `text` as the whole lock file at `path`, relative to the current folder. A disk error comes back as a
    * failure with its `reason`, never a throw.

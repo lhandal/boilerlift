@@ -66,7 +66,7 @@ Run `lift status`. For each workflow of the target it shows where it stands on t
 
 ### How do I see what changed in a workflow in the n8n editor before I deploy?
 
-Run `lift diff`. It shows, node by node, how each workflow file differs from its current n8n draft: the content the next `lift deploy` overwrites. It only reads. [`lift diff`](commands/diff.md)
+Run `lift diff`. It shows, node by node, how each workflow file differs from its current n8n draft. [Deploy checks the saved draft](commands/deploy.md#resolve-a-draft-conflict) before updating it. It only reads. [`lift diff`](commands/diff.md)
 
 ### How do I check a workflow still works before I deploy or publish?
 

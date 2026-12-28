@@ -503,7 +503,7 @@ Run \`lift help <command>\` for the options of one command.
 
     expect(result).toEqual({
       exitCode: 0,
-      stdout: `Usage: lift deploy [--target <name> | --all] [--dry-run] [--skip-node-check] [--json]
+      stdout: `Usage: lift deploy [--target <name> | --all] [--dry-run] [--expect-draft <name:hash>] [--skip-node-check] [--json]
 
 Deliver your workflows to your n8n instance as drafts
 
@@ -523,6 +523,10 @@ your workflows by these ids only: never by name or tag, and it never touches a w
 not record. Commit the file after each deploy that changes it, so the next deploy, from any
 machine, updates the same workflows. A recorded id that n8n no longer has (deleted for good)
 is created again from code, and the new id recorded.
+
+Deploy records the saved draft hash after writing. A different or missing hash blocks an
+update or restore. Review lift diff and the settings in n8n before using --expect-draft
+with the exact name and hash reported. This deploys only that workflow on one target.
 
 Nothing is written until the instance proves it saves drafts (n8n 2.35.0 or later).
 A failure on one workflow fails only that workflow; the others are still delivered.
@@ -564,12 +568,13 @@ With one target declared, the command runs on it. With several, name one with --
 or run on every one in turn with --all.
 
 Options:
-      --dry-run          Show what deploy would do; write nothing
-      --skip-node-check  Deploy without checking that the instance has the nodes
-      --json             Print the report as JSON
-  -t, --target <name>    Run on this target of boilerlift.config.ts
-      --all              Run on every target, in the order boilerlift.config.ts declares them
-  -h, --help             Show this help
+      --dry-run                   Show what deploy would do; write nothing
+      --expect-draft <name:hash>  Deploy only one reviewed draft if its current hash still matches
+      --skip-node-check           Deploy without checking that the instance has the nodes
+      --json                      Print the report as JSON
+  -t, --target <name>             Run on this target of boilerlift.config.ts
+      --all                       Run on every target, in the order boilerlift.config.ts declares them
+  -h, --help                      Show this help
 
 Exit codes:
   0   Every workflow delivered, or nothing to deploy
@@ -578,7 +583,7 @@ Exit codes:
   4   The API key is rejected
   5   At least one workflow failed; the others were delivered
   6   The instance is older than n8n 2.35.0: nothing was written
-  7   A workflow was created but boilerlift.lock.json could not be written: the run stopped there
+  7   A workflow was saved but boilerlift.lock.json could not be written: the run stopped there
   8   Workflows use credentials the target does not provide: nothing was written to it
   9   Workflows use credential(), and the API key lacks the credential:list scope: nothing was written to the target
   16  Workflows use community or native nodes the instance cannot run: nothing was written to the target

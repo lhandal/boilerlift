@@ -24,7 +24,7 @@ A workflow of the project (a workflow file of the target) gets the first state t
 | --- | --- | --- |
 | `missing` | missing on the instance: `boilerlift.lock.json` records no id for it, or n8n no longer has that id (404) | `lift deploy` |
 | `archived` | archived in n8n — next deploy restores it | `lift deploy` |
-| `differs` | differs from n8n — next deploy overwrites the n8n draft | `lift deploy` |
+| `differs` | differs from n8n — review the draft before deploying | `lift deploy` |
 | `draft-pending` | draft not yet published: the n8n draft holds the local file, but it is not the published version, or nothing is published | `lift publish <name>` |
 | `up-to-date` | up to date: the published version holds the local file | none |
 
@@ -41,7 +41,7 @@ With a target named (`-t`) or `--all`, each next command carries `--target <name
 ```text
 lift status · dev (https://n8n.example.com)
 
-~ crm-import    differs from n8n — next deploy overwrites the n8n draft  https://n8n.example.com/workflow/crm1
+~ crm-import    differs from n8n — review the draft before deploying  https://n8n.example.com/workflow/crm1
   → lift deploy
 ^ daily-report  draft not yet published  https://n8n.example.com/workflow/rep1
   → lift publish daily-report

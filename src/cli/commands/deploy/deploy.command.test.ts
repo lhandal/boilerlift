@@ -1,3 +1,4 @@
+import { saved_lock } from '#src/core/deliver/draft.fake';
 import { describe, expect, test } from 'vitest';
 import { CommandContext, CommandInput } from '#src/cli/cli.model';
 import {
@@ -15,7 +16,6 @@ import {
 import { deployCommand } from '#src/cli/commands/deploy/deploy.command';
 import { fakeCredentialEntry, fakeWorkflowFileUsing } from '#src/core/compile/credential.fake';
 import { fakeLocalWorkflow, fakeNode, fakeWorkflowFile } from '#src/core/compile/workflow.fake';
-import { fakeLockText } from '#src/core/lock/lock-file.fake';
 import { FakeN8n, fakeCommunityPackage, fakeCredential, fakeN8n, fakeN8nByOrigin, fakeN8nWorkflow, httpError, invalidResponse, unreachable } from '#src/core/n8n/n8n.fake';
 import { FakeNativeNodes, fakeNativeNodes } from '#src/core/native-nodes/native-nodes.fake';
 import { runCli } from '#src/cli/run-cli';
@@ -42,6 +42,141 @@ const NATIVE_FILE = fakeWorkflowFile({
 });
 const HAND_ADDED = { id: 'h', name: 'hand-added' };
 
+describe('draft protection', () => {
+  test('Should allow exactly the reviewed workflow when an old lock file records only its id', async () => {
+    const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(CRM, { id: 'crm1', name: 'Previous name' })] });
+    const lock = recorded({ 'crm-import': 'crm1' });
+    const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve(FILES) }, lock);
+    const preview = await deployCommand.run(DRY_RUN_JSON, ctx);
+    const review = preview.stdout.match(/--expect-draft (crm-import:[a-f0-9]{64})/)?.[1];
+    if (!review) throw new Error('missing review hint');
+
+    const result = await runCli(['deploy', '--expect-draft', review], ctx);
+
+    expect(preview.exitCode).toBe(5);
+    expect(result.exitCode).toBe(0);
+    expect(n8n.workflows.map(({ name }) => name)).toEqual([CRM.name]);
+    expect(lock.text()).toContain('"draftHash"');
+  });
+
+  test('Should refuse a stale review when a setting changed after preview', async () => {
+    const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(CRM, { id: 'crm1', name: 'Previous name' })] });
+    const lock = recorded({ 'crm-import': 'crm1' });
+    const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve(FILES) }, lock);
+    const preview = await deployCommand.run(DRY_RUN_JSON, ctx);
+    const review = preview.stdout.match(/--expect-draft (crm-import:[a-f0-9]{64})/)?.[1];
+    const draft = n8n.workflows[0];
+    if (!review || !draft) throw new Error('missing draft');
+    draft.settings.executionTimeout = 239;
+
+    const result = await runCli(['deploy', '--expect-draft', review], ctx);
+
+    expect(result.exitCode).toBe(5);
+    expect(n8n.calls.every((call) => call.startsWith('GET '))).toBe(true);
+    expect(lock.writes).toEqual([]);
+  });
+
+  test('Should prevent duplicate creation on a reviewed retry when the mapping is gone', async () => {
+    const n8n = fakeN8n();
+    const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve(FILES) });
+
+    const result = await runCli(['deploy', '--expect-draft', 'crm-import:' + '0'.repeat(64)], ctx);
+
+    expect(result.exitCode).toBe(5);
+    expect(n8n.workflows).toEqual([]);
+  });
+
+  test('Should refuse an unscoped review when a hash is malformed', async () => {
+    const ctx = context({});
+
+    const result = await runCli(['deploy', '--expect-draft', 'crm-import:short'], ctx);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain('--expect-draft');
+  });
+
+  test('Should send nothing when a local writer already holds the guard', async () => {
+    const ctx = context({ acquire_deploy: () => Promise.resolve({ ok: false, error: { reason: 'busy' } }) });
+
+    const result = await deployCommand.run(JSON_INPUT, ctx);
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toContain('deploy-lock');
+  });
+
+  test('Should release the guard when the project fails to load', async () => {
+    let released = false;
+    const ctx = context({
+      loadWorkflowFiles: () => Promise.reject(new Error('test load failure')),
+      acquire_deploy: () => Promise.resolve({ ok: true, value: () => {
+        released = true;
+        return Promise.resolve();
+      } }),
+    });
+
+    await expect(deployCommand.run(TEXT, ctx)).rejects.toThrow('test load failure');
+
+    expect(released).toBe(true);
+  });
+
+  test('Should keep an editor change when a later deploy uses the previous lock file', async () => {
+    const n8n = fakeN8n();
+    const lock = fakeLockFile();
+    const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([fakeWorkflowFile(CRM)]) }, lock);
+    await deployCommand.run(TEXT, ctx);
+    const original = lock.text();
+    const draft = n8n.workflows[0];
+    if (!draft) throw new Error('missing draft');
+    draft.name = 'Saved in the editor';
+
+    const result = await deployCommand.run(JSON_INPUT, ctx);
+
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stdout).toContain('draft changed');
+    expect(n8n.calls.some((call) => call.startsWith('PUT /api/v1/workflows/w1?') || call === 'PUT /api/v1/workflows/w1')).toBe(false);
+    expect(draft.name).toBe('Saved in the editor');
+    expect(lock.text()).toBe(original);
+  });
+
+  test('Should refuse a settings-only edit when the same version id is still published', async () => {
+    const n8n = fakeN8n();
+    const lock = fakeLockFile();
+    let local = CRM;
+    const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([fakeWorkflowFile(local)]) }, lock);
+    await deployCommand.run(TEXT, ctx);
+    const draft = n8n.workflows[0];
+    if (!draft) throw new Error('missing draft');
+    draft.activeVersionId = draft.versionId;
+    draft.settings.executionTimeout = 239;
+    local = { ...CRM, name: 'Local edit' };
+
+    const result = await deployCommand.run(DRY_RUN_JSON, ctx);
+
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stdout).toContain('draft changed');
+    expect(draft.settings.executionTimeout).toBe(239);
+  });
+
+  test('Should stop an out-of-date checkout when another checkout deploys an update', async () => {
+    const n8n = fakeN8n();
+    const lock = fakeLockFile();
+    let local = CRM;
+    const project: Partial<CommandContext> = { fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([fakeWorkflowFile(local)]) };
+    await deployCommand.run(TEXT, context(project, lock));
+    const other = fakeLockFile({ text: lock.text() });
+    local = { ...CRM, name: 'First edit' };
+    const accepted = await deployCommand.run(TEXT, context(project, lock));
+    local = { ...CRM, name: 'Competing edit' };
+
+    const rejected = await deployCommand.run(TEXT, context(project, other));
+
+    expect(accepted.exitCode).toBe(0);
+    expect(rejected.exitCode).not.toBe(0);
+    expect(n8n.workflows[0]?.name).toBe('First edit');
+  });
+});
+
+
 const KEY_HINT = 'Create a key in n8n → Settings → n8n API, then set it as the apiKey of the target in boilerlift.config.ts, through the environment variable it reads';
 const RETRY_HINT = 'Check the workflow file and the n8n instance (n8n 2.35.0 or later), then run deploy again';
 
@@ -61,13 +196,13 @@ function untaggedTarget(): CommandContext['loadProjectConfig'] {
 }
 
 /** A lock file that records `entries` (stable name → n8n id) for the instance of the single target. */
-function recorded(entries: Record<string, string>): FakeLockFile {
-  return fakeLockFile({ text: fakeLockText(entries) });
+function recorded(entries: Record<string, string>, previous: FakeN8n['workflows'] = []): FakeLockFile {
+  return fakeLockFile({ text: saved_lock(entries, previous) });
 }
 
 /** The lock file of mixedInstance: it records CRM and REPORT. */
 function mixedLock(): FakeLockFile {
-  return recorded({ 'crm-import': 'crm1', 'daily-report': 'rep1' });
+  return recorded({ 'crm-import': 'crm1', 'daily-report': 'rep1' }, mixedInstance().workflows);
 }
 
 /** Deploying FILES here, with mixedLock, updates CRM (which also carries a hand-added tag), skips REPORT and creates INVOICE. */
@@ -89,7 +224,7 @@ function failingUpdateInstance(): FakeN8n {
 }
 
 function crmLock(): FakeLockFile {
-  return recorded({ 'crm-import': 'crm1' });
+  return recorded({ 'crm-import': 'crm1' }, [fakeN8nWorkflow(CRM, { id: 'crm1', name: 'CRM import (old)' })]);
 }
 
 /** Deploying FILES here stops on the first create: the instance rejects the API key with HTTP 401. */
@@ -183,7 +318,7 @@ Tag boilerlift:dev added to 3 workflows
     const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(REPORT, { id: 'rep1' })] });
     const ctx = context(
       { fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([REPORT].map(fakeWorkflowFile)) },
-      recorded({ 'daily-report': 'rep1' }),
+      recorded({ 'daily-report': 'rep1' }, n8n.workflows),
     );
 
     const result = await deployCommand.run(JSON_INPUT, ctx);
@@ -195,7 +330,7 @@ Tag boilerlift:dev added to 3 workflows
     const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(REPORT, { id: 'rep1' })] });
     const ctx = context(
       { fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([REPORT, NEW].map(fakeWorkflowFile)) },
-      recorded({ 'daily-report': 'rep1' }),
+      recorded({ 'daily-report': 'rep1' }, n8n.workflows),
     );
 
     const result = await deployCommand.run(JSON_INPUT, ctx);
@@ -412,7 +547,7 @@ Nothing was written to n8n.
 
   test('Should print the restore and its warning when the recorded workflow is archived', async () => {
     const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(REPORT, { id: 'rep1', name: 'Daily report (old)', isArchived: true })] });
-    const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([fakeWorkflowFile(REPORT)]) }, recorded({ 'daily-report': 'rep1' }));
+    const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([fakeWorkflowFile(REPORT)]) }, recorded({ 'daily-report': 'rep1' }, n8n.workflows));
 
     const result = await deployCommand.run(TEXT, ctx);
 
@@ -428,13 +563,14 @@ Nothing was written to n8n.
 Tag boilerlift:dev added to 1 workflows
 
 → lift publish  publishes the drafts
+→ commit boilerlift.lock.json  it was updated
 `,
     });
   });
 
   test('Should unarchive, then update as a draft when it restores a workflow', async () => {
     const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(REPORT, { id: 'rep1', name: 'Daily report (old)', isArchived: true })] });
-    const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([fakeWorkflowFile(REPORT)]) }, recorded({ 'daily-report': 'rep1' }));
+    const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([fakeWorkflowFile(REPORT)]) }, recorded({ 'daily-report': 'rep1' }, n8n.workflows));
 
     await deployCommand.run(TEXT, ctx);
 
@@ -535,7 +671,7 @@ n8n can still reject a write; this preview covers what reads can show.
   ])('Should write nothing when it runs with %s', async (_flags, input) => {
     const seed = [fakeN8nWorkflow(CRM, { id: 'crm1', name: 'CRM import (old)' }), fakeN8nWorkflow(REPORT, { id: 'rep1', isArchived: true })];
     const n8n = fakeN8n({ workflows: seed });
-    const lock = recorded({ 'crm-import': 'crm1', 'daily-report': 'rep1', 'invoice-sync': 'gone' });
+    const lock = recorded({ 'crm-import': 'crm1', 'daily-report': 'rep1', 'invoice-sync': 'gone' }, n8n.workflows);
     const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve(FILES) }, lock);
 
     await deployCommand.run(input, ctx);
@@ -551,7 +687,7 @@ n8n can still reject a write; this preview covers what reads can show.
     const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(REPORT, { id: 'rep1', isArchived: true })] });
     const ctx = context(
       { fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([REPORT, NEW].map(fakeWorkflowFile)) },
-      recorded({ 'daily-report': 'rep1' }),
+      recorded({ 'daily-report': 'rep1' }, n8n.workflows),
     );
 
     const result = await deployCommand.run(DRY_RUN_JSON, ctx);
@@ -652,14 +788,14 @@ n8n can still reject a write; this preview covers what reads can show.
         '→ Check that the url of the target points to an n8n instance (n8n 2.35.0 or later), then run deploy again\n',
     );
   });
-  test('Should update a recorded workflow by its id when it was renamed in n8n', async () => {
+  test('Should refuse to overwrite a recorded workflow when it was renamed in n8n', async () => {
     const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(CRM, { id: 'crm1', name: 'Renamed in n8n' })] });
     const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([fakeWorkflowFile(CRM)]) }, crmLock());
 
     const result = await deployCommand.run(TEXT, ctx);
 
-    expect(result.stdout).toContain('~ crm-import  updated  https://n8n.example.com/workflow/crm1 (draft; published version still running)\n');
-    expect(n8n.workflows).toEqual([expect.objectContaining({ id: 'crm1', name: 'CRM import' })]);
+    expect(result.exitCode).toBe(5);
+    expect(n8n.workflows).toEqual([expect.objectContaining({ id: 'crm1', name: 'Renamed in n8n' })]);
   });
 
   test('Should never call or change a workflow on the instance when the lock file does not record it', async () => {
@@ -682,7 +818,7 @@ n8n can still reject a write; this preview covers what reads can show.
 
     await deployCommand.run(TEXT, ctx);
 
-    expect(lock.text()).toBe(fakeLockText({ 'crm-import': 'crm1', 'daily-report': 'rep1', 'invoice-sync': 'w1' }));
+    expect(lock.text()).toBe(saved_lock({ 'crm-import': 'crm1', 'daily-report': 'rep1', 'invoice-sync': 'w1' }, n8n.workflows));
   });
 
   test('Should tell the user to commit the lock file when deploy created a workflow', async () => {
@@ -694,24 +830,24 @@ n8n can still reject a write; this preview covers what reads can show.
     expect(result.stdout).toMatch(/\n→ commit boilerlift\.lock\.json {2}it was updated\n$/);
   });
 
-  test('Should not write the lock file when only recorded workflows changed', async () => {
+  test('Should update the lock file when only recorded workflows changed', async () => {
     const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(CRM, { id: 'crm1', name: 'CRM import (old)' })] });
     const lock = crmLock();
     const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([fakeWorkflowFile(CRM)]) }, lock);
 
     const result = await deployCommand.run(JSON_INPUT, ctx);
 
-    expect(lock.writes).toEqual([]);
-    expect(JSON.parse(result.stdout)).toMatchObject({ lockFile: { path: 'boilerlift.lock.json', changed: false } });
+    expect(lock.writes).toEqual(['boilerlift.lock.json']);
+    expect(JSON.parse(result.stdout)).toMatchObject({ lockFile: { path: 'boilerlift.lock.json', changed: true } });
   });
 
-  test('Should not mention the lock file in the text report when it did not change', async () => {
+  test('Should mention the lock file in the text report when the draft hash changed', async () => {
     const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(CRM, { id: 'crm1', name: 'CRM import (old)' })] });
     const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([fakeWorkflowFile(CRM)]) }, crmLock());
 
     const result = await deployCommand.run(TEXT, ctx);
 
-    expect(result.stdout).not.toContain('boilerlift.lock.json');
+    expect(result.stdout).toContain('boilerlift.lock.json');
   });
 
   test('Should recreate the workflow and record its new id when the recorded id answers 404', async () => {
@@ -732,7 +868,7 @@ Tag boilerlift:dev added to 1 workflows
 → lift publish  publishes the drafts
 → commit boilerlift.lock.json  it was updated
 `,
-      lock: fakeLockText({ 'crm-import': 'w1' }),
+      lock: saved_lock({ 'crm-import': 'w1' }, n8n.workflows),
     });
   });
 
@@ -771,7 +907,7 @@ n8n can still reject a write; this preview covers what reads can show.
 
   test('Should call no tag endpoint when the target turns the tag off', async () => {
     const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(CRM, { id: 'crm1', name: 'CRM import (old)' }), fakeN8nWorkflow(REPORT, { id: 'rep1' })] });
-    const lock = recorded({ 'crm-import': 'crm1', 'daily-report': 'rep1', 'invoice-sync': 'gone' });
+    const lock = recorded({ 'crm-import': 'crm1', 'daily-report': 'rep1', 'invoice-sync': 'gone' }, n8n.workflows);
     const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([...FILES, fakeWorkflowFile(NEW)]), loadProjectConfig: untaggedTarget() }, lock);
 
     const result = await deployCommand.run(TEXT, ctx);
@@ -784,7 +920,7 @@ n8n can still reject a write; this preview covers what reads can show.
 
   test('Should warn with the workflow and the error, and keep exit 0, when the tag cannot be added', async () => {
     const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(REPORT, { id: 'rep1' })], failures: [httpError('PUT /api/v1/workflows/rep1/tags', 403, 'Forbidden')] });
-    const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([fakeWorkflowFile(REPORT)]) }, recorded({ 'daily-report': 'rep1' }));
+    const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([fakeWorkflowFile(REPORT)]) }, recorded({ 'daily-report': 'rep1' }, n8n.workflows));
 
     const result = await deployCommand.run(TEXT, ctx);
 
@@ -803,7 +939,7 @@ n8n can still reject a write; this preview covers what reads can show.
 
   test('Should print no tag line when every workflow already has the target tag', async () => {
     const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(REPORT, { id: 'rep1', tags: [{ id: 't', name: 'boilerlift:dev' }] })] });
-    const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([fakeWorkflowFile(REPORT)]) }, recorded({ 'daily-report': 'rep1' }));
+    const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([fakeWorkflowFile(REPORT)]) }, recorded({ 'daily-report': 'rep1' }, n8n.workflows));
 
     const result = await deployCommand.run(TEXT, ctx);
 
@@ -829,14 +965,14 @@ n8n can still reject a write; this preview covers what reads can show.
     expect({ exitCode: result.exitCode, requests: n8n.requests }).toEqual({ exitCode: 1, requests: [] });
   });
 
-  test('Should leave the lock file untouched when it restores an archived workflow', async () => {
+  test('Should refresh the saved draft when it restores an archived workflow', async () => {
     const n8n = fakeN8n({ workflows: [fakeN8nWorkflow(REPORT, { id: 'rep1', name: 'Daily report (old)', isArchived: true })] });
-    const lock = recorded({ 'daily-report': 'rep1' });
+    const lock = recorded({ 'daily-report': 'rep1' }, n8n.workflows);
     const ctx = context({ fetch: n8n.fetch, loadWorkflowFiles: () => Promise.resolve([fakeWorkflowFile(REPORT)]) }, lock);
 
     await deployCommand.run(TEXT, ctx);
 
-    expect(lock.writes).toEqual([]);
+    expect(lock.writes).toEqual(['boilerlift.lock.json']);
   });
 
   test('Should stop with exit 7 and name the created id when the lock file cannot be written', async () => {
@@ -900,7 +1036,7 @@ Invalid boilerlift.lock.json. Nothing was sent to n8n.
       'Commit the file after each deploy that changes it',
       'is created again from code, and the new id recorded.',
       '1 to 64 of a-z, 0-9 and -.',
-      '7  A workflow was created but boilerlift.lock.json could not be written',
+      '7  A workflow was saved but boilerlift.lock.json could not be written',
     ];
 
     expect(lines.filter((line) => !usage.includes(line))).toEqual([]);
@@ -1511,7 +1647,7 @@ Tag boilerlift:dev added to 1 workflows
       stdout: '',
       stderr: `Unknown option '--nope'
 
-Usage: lift deploy [--target <name> | --all] [--dry-run] [--skip-node-check] [--json]
+Usage: lift deploy [--target <name> | --all] [--dry-run] [--expect-draft <name:hash>] [--skip-node-check] [--json]
 
 Deliver your workflows to your n8n instance as drafts
 
@@ -1531,6 +1667,10 @@ your workflows by these ids only: never by name or tag, and it never touches a w
 not record. Commit the file after each deploy that changes it, so the next deploy, from any
 machine, updates the same workflows. A recorded id that n8n no longer has (deleted for good)
 is created again from code, and the new id recorded.
+
+Deploy records the saved draft hash after writing. A different or missing hash blocks an
+update or restore. Review lift diff and the settings in n8n before using --expect-draft
+with the exact name and hash reported. This deploys only that workflow on one target.
 
 Nothing is written until the instance proves it saves drafts (n8n 2.35.0 or later).
 A failure on one workflow fails only that workflow; the others are still delivered.
@@ -1572,12 +1712,13 @@ With one target declared, the command runs on it. With several, name one with --
 or run on every one in turn with --all.
 
 Options:
-      --dry-run          Show what deploy would do; write nothing
-      --skip-node-check  Deploy without checking that the instance has the nodes
-      --json             Print the report as JSON
-  -t, --target <name>    Run on this target of boilerlift.config.ts
-      --all              Run on every target, in the order boilerlift.config.ts declares them
-  -h, --help             Show this help
+      --dry-run                   Show what deploy would do; write nothing
+      --expect-draft <name:hash>  Deploy only one reviewed draft if its current hash still matches
+      --skip-node-check           Deploy without checking that the instance has the nodes
+      --json                      Print the report as JSON
+  -t, --target <name>             Run on this target of boilerlift.config.ts
+      --all                       Run on every target, in the order boilerlift.config.ts declares them
+  -h, --help                      Show this help
 
 Exit codes:
   0   Every workflow delivered, or nothing to deploy
@@ -1586,7 +1727,7 @@ Exit codes:
   4   The API key is rejected
   5   At least one workflow failed; the others were delivered
   6   The instance is older than n8n 2.35.0: nothing was written
-  7   A workflow was created but boilerlift.lock.json could not be written: the run stopped there
+  7   A workflow was saved but boilerlift.lock.json could not be written: the run stopped there
   8   Workflows use credentials the target does not provide: nothing was written to it
   9   Workflows use credential(), and the API key lacks the credential:list scope: nothing was written to the target
   16  Workflows use community or native nodes the instance cannot run: nothing was written to the target

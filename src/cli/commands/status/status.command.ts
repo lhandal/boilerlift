@@ -15,7 +15,7 @@ import { StatusFilter } from '#src/core/status/status.model';
 const DESCRIPTION = `Shows where each workflow of a target stands on its n8n instance, and the next step:
   missing on the instance: ./${LOCK_FILE} records no id for it, or n8n no longer has that id,
   archived in n8n: it was deleted in the n8n editor; the next deploy restores it,
-  differs from n8n: the local file and the n8n draft differ; the next deploy overwrites the draft,
+  differs from n8n: review the differences before deploying,
   draft not yet published: the n8n draft holds the local file, but it is not the published version;
     lift publish <name> publishes it,
   up to date: the published version holds the local file,

@@ -21,7 +21,7 @@ const SYMBOL_OF: Record<WorkflowState, Row['symbol']> = {
 const LABELS: Record<WorkflowState, string> = {
   missing: 'missing on the instance',
   archived: 'archived in n8n — next deploy restores it',
-  differs: 'differs from n8n — next deploy overwrites the n8n draft',
+  differs: 'differs from n8n — review the draft before deploying',
   'draft-pending': 'draft not yet published',
   'up-to-date': 'up to date',
   removed: 'removed from the project — lift clean archives it',

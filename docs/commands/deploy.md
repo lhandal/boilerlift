@@ -9,6 +9,7 @@ lift deploy --all      # every target, one after the other
 lift deploy --dry-run  # show what deploy would do, write nothing
 lift deploy --json     # the report as JSON, for scripts and AI agents
 lift deploy --skip-node-check  # do not check the community and native nodes
+lift deploy -t prod --expect-draft <name>:<hash>  # only after reviewing a conflict
 ```
 
 While it runs, it shows what it is doing on stderr (`Deploying orders (2/5)`): one live line in a terminal, one line per step in CI or a pipe. With `--json`, it shows none.
@@ -148,9 +149,9 @@ Tag boilerlift:prod added to 4 workflows
 ```
 
 - New workflows are created and never published, and their ids recorded in `boilerlift.lock.json`.
-- Changed workflows are updated as drafts: the published version keeps running until you run `lift publish`.
+- A local change updates the draft if the saved hash still matches. The published version keeps running until you run `lift publish`.
 - Workflows whose current draft already matches the file are skipped, so a rerun changes nothing.
-- A workflow deleted in the n8n editor is only archived. `deploy` unarchives it and updates it as a draft (`restored`), with a warning: it stays unpublished until you publish it. This needs the `workflow:delete` scope on the API key.
+- Archiving a workflow in the editor changes the draft hash. After review, `deploy` can unarchive it and update the draft (`restored`). It stays unpublished until you publish it. This needs the `workflow:delete` scope on the API key.
 - A recorded workflow that n8n no longer has (deleted for good, so its id answers 404) is created again (`* recreated`), and its new id replaces the old one in the lock file.
 - A failure on one workflow marks it `✗ … failed`, with the failed call and the next step below its name, and the others are still delivered.
 - An unreachable instance or a rejected key stops the run: the workflows not yet processed are listed as `– … not processed`.
@@ -181,31 +182,48 @@ The actions and the JSON report are typed in [`src/core/deliver/deploy.model.ts`
 
 ## The lock file
 
-When `deploy` creates a workflow, it records its n8n id in **`boilerlift.lock.json`** at the project root, under the instance (the `url` of the target) and the stable name:
+After a create, update or restore, `deploy` reads the saved draft back from n8n. It records the id and a hash of the verified content in **`boilerlift.lock.json`** under the instance URL and stable name.
 
 ```json
 {
   "version": 1,
   "instances": {
     "https://your-n8n.example.com": {
-      "crm-import": { "n8nId": "7Hq2" }
+      "crm-import": { "n8nId": "7Hq2", "draftHash": "336b740ab904acbb06b94e15ffa1545298a7deb0a14082367cee25953b966789" }
     }
   }
 }
 ```
 
-`deploy` finds your workflows by these ids only, never by name or tag. Renaming the workflow in n8n keeps the link (the name in the file wins on the next update); renaming the file makes a new workflow. A workflow on the instance that the lock file does not list is never touched, so several projects can share one instance.
+`deploy` finds your workflows by these ids only, never by name or tag. Renaming the workflow in n8n keeps the link and triggers a conflict on update. Renaming the file makes a new workflow. A workflow on the instance that the lock file does not list is never touched, so several projects can share one instance.
 
 **Commit `boilerlift.lock.json`** after each deploy that changes it (the report then ends with `→ commit boilerlift.lock.json  it was updated`): a deploy from another machine or from CI without it would create the workflows again.
 
-- Updates, skips, restores and dry runs never write it.
-- If it cannot be written after a create, the run stops (exit 7): the error names the created id, and the hint says what to add to the file by hand.
+- Skips and dry runs never write it. An existing entry with only an id stays readable. Review that draft before its first update or restore.
+- If the file cannot be saved, deploy stops with exit 7. Check the draft before retrying. When a new workflow cannot be verified, deploy tries to save its id alone to avoid creating it twice.
 - An invalid `boilerlift.lock.json` stops `deploy` before any call (exit 1).
 - Workflows tagged `boilerlift:<stable-name>` by earlier versions are not taken over: with no record, `deploy` creates them again. Their tags stay; delete or archive the old copies in the n8n editor.
 
 Each workflow that exists on the instance shows its workflow link, `<target url>/workflow/<id>`, in place of its file path, so a click opens it in the n8n editor. A failed or not processed workflow keeps its file path. With `--json`, each result carries the same link as `url`, or `null` when its line has none.
 
 Why ids and not names: [ADR 0009](../adr/0009-lock-file-identity.md).
+
+## Resolve a draft conflict
+
+An update or restore fails if the recorded hash is missing or the server draft has changed. Other workflows may still deploy. The hash covers the id, name, nodes, connections, settings, pin data, node groups, description and archive state. Publishing the same content and changing tags leave this hash unchanged. The lock file stores no workflow content.
+
+1. Run `lift deploy --dry-run -t prod`. A conflicting workflow reports a failure and a review value such as `crm-import:<hash>`. Replace `prod` with your target.
+2. Run `lift diff crm-import -t prod` and inspect the saved draft in n8n. Check settings the file omits, pins and node groups too. The file diff can omit those. Save the changes you want to keep and reconcile them with the local workflow.
+3. For an intentional replacement, copy the exact `--expect-draft` argument from the conflict you reviewed. Run `lift deploy -t prod --dry-run --expect-draft crm-import:<hash>`, then repeat without `--dry-run` when ready. This selects only that file. A missing id, a different draft or a different instance blocks the retry. A stale review cannot create a new workflow.
+4. Commit the updated lock file with the workflow. If another checkout already deployed the change, obtain its updated lock file before editing further.
+
+Use the review value from the reported conflict. The saved `draftHash` in the lock file is a different value. Never automatically retry a conflict with a fresh review value.
+
+### Concurrent deployments
+
+Two deploys sharing a home directory cannot run together if they target the same instance URL or share a lock file. The second stops before loading workflow files. After an interrupted process, check that the other deploy really ended before removing the exact empty lock directory reported by the command. Dry runs take no lock.
+
+For each existing workflow, deploy reads the draft again just before changing it. The public n8n update used here still has a gap between that read and the write. Editors, older CLIs and runners on other machines can write in this gap. Coordinate a single writer across those paths. When n8n supplies a revision counter, an unexpected count on readback flags a possible overwrite. That warning comes **after** the write. Stop, preserve both copies and check n8n history and backups before retrying.
 
 ## Dry run
 

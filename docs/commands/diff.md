@@ -1,6 +1,6 @@
 # `lift diff`
 
-Shows, node by node, how each workflow file of the target differs from its current n8n draft: the content the next `lift deploy` overwrites. Run it before a deploy to see a change made in the n8n editor before the deploy replaces it. It only reads: nothing changes on the instance or in the project.
+Shows, node by node, how each workflow file of the target differs from its current n8n draft. [Deploy checks the saved draft](deploy.md#resolve-a-draft-conflict) before updating it. Run it before a deploy to see a change made in the n8n editor before the deploy replaces it. It only reads: nothing changes on the instance or in the project.
 
 ```sh
 lift diff                # every workflow of the only target, or of the one named with -t
